@@ -1,5 +1,6 @@
 import re
-from typing import Any, List, Dict, Tuple, Optional, cast
+import threading
+from typing import Any, List, Dict, NamedTuple, Tuple, Optional, cast
 from fuzzywuzzy import fuzz
 from lxml import etree
 from optics_framework.common.logging_config import internal_logger
@@ -164,24 +165,74 @@ def _element_xpath(element) -> str:
     return "//" + "/".join(steps)
 
 
+class _Read(NamedTuple):
+    """One parsed page source; its tree and root travel together so no lookup pairs two reads."""
+
+    tree: Any = None
+    root: Any = None
+
+
 class UIHelper:
+    # Class default, so a helper made without __init__ (as unit tests do) starts with no read.
+    _latest = _Read()
+
     def __init__(self, appium_driver):
         """
         Initialize UIHelper with Appium object (not just WebDriver).
         """
         self.driver = appium_driver
-        self.tree = None
-        self.root = None
         self.prev_hash = None
+
+    def _reads(self) -> threading.local:
+        reads = self.__dict__.get("_thread_reads")
+        if reads is None:
+            reads = self.__dict__.setdefault("_thread_reads", threading.local())
+        return reads
+
+    @property
+    def _read(self) -> _Read:
+        """The page source this thread read last, else the latest one any thread read.
+
+        A lookup reads ``tree`` / ``root`` right after its own ``get_page_source()``. Keeping each thread's
+        read apart means another thread's read in between (``optics serve`` capturing the page source on a
+        worker thread) cannot swap the screen a lookup searches.
+        """
+        own = getattr(self._reads(), "read", None)
+        return self._latest if own is None else own
+
+    def _keep(self, read: _Read) -> None:
+        self._reads().read = read
+        self._latest = read
+
+    @property
+    def tree(self):
+        return self._read.tree
+
+    @tree.setter
+    def tree(self, tree) -> None:
+        self._keep(self._read._replace(tree=tree))
+
+    @property
+    def root(self):
+        return self._read.root
+
+    @root.setter
+    def root(self, root) -> None:
+        self._keep(self._read._replace(root=root))
+
+    def _parse(self, page_source: str) -> None:
+        tree = etree.ElementTree(etree.fromstring(page_source.encode("utf-8")))
+        self._keep(_Read(tree, tree.getroot()))
 
     def get_page_source(self):
         """
         Fetch the current UI tree (page source) from the Appium driver.
+
+        The tree becomes this thread's ``tree`` / ``root`` and the latest read for threads that have none.
         """
         time_stamp = utils.get_timestamp()
         page_source = self.driver.page_source()
-        self.tree = etree.ElementTree(etree.fromstring(page_source.encode("utf-8")))
-        self.root = self.tree.getroot()
+        self._parse(page_source)
         internal_logger.debug(f"Page source fetched at: {time_stamp}")
         return page_source, time_stamp
 
@@ -202,8 +253,7 @@ class UIHelper:
             return None, time_stamp
 
         self.prev_hash = new_hash
-        self.tree = etree.ElementTree(etree.fromstring(page_source.encode("utf-8")))
-        self.root = self.tree.getroot()
+        self._parse(page_source)
         internal_logger.debug(f"Page source fetched at: {time_stamp}")
         return page_source, time_stamp
 
